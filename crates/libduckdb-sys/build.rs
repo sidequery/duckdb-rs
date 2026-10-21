@@ -237,6 +237,18 @@ mod build_linked {
                 println!("cargo:rustc-link-search={dir}");
             }
 
+            // Cargo filters loader search paths outside its target directory.
+            // Keep explicitly supplied dynamic libraries beside executables,
+            // as for downloaded libraries, without linking loadable extensions.
+            if !lib_found && !is_loadable_extension() && link_directive() == "dylib=duckdb" {
+                if let Some(archive) = LibduckdbArchive::for_target(&env::var("TARGET").unwrap()) {
+                    let library = Path::new(&dir).join(archive.dynamic_lib);
+                    println!("cargo:rerun-if-changed={}", library.display());
+                    copy_libduckdb(Path::new(&dir), archive.dynamic_lib, out_dir)
+                        .unwrap_or_else(|err| panic!("Failed to stage explicit libduckdb: {err}"));
+                }
+            }
+
             return HeaderLocation::from_env(Path::new(&dir));
         }
 
@@ -393,6 +405,9 @@ mod build_linked {
         fs::create_dir_all(&deps_dir)?;
         let source = download_dir.join(lib_filename);
         let dest = deps_dir.join(lib_filename);
+        if dest.exists() && fs::canonicalize(&source)? == fs::canonicalize(&dest)? {
+            return Ok(());
+        }
         if dest.exists() {
             fs::remove_file(&dest)?;
         }
