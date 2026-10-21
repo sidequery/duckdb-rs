@@ -4,6 +4,43 @@ use std::{default::Default, ffi::CString, os::raw::c_char, ptr};
 
 use strum::{AsRefStr, Display, EnumString};
 
+impl crate::Connection {
+    /// Reads a connection configuration option through the C API without preparing
+    /// or executing SQL. This preserves any current profiler state and output.
+    ///
+    /// Returns DuckDB's string representation, or `None` for an unknown option or
+    /// a SQL NULL value (for example, `enable_profiling` while disabled).
+    pub fn get_config_option(&self, name: &str) -> Result<Option<String>> {
+        let name = CString::new(name)?;
+        let connection = self.db.borrow();
+        // The RefCell borrow keeps the connection alive and excludes concurrent
+        // access. The context and returned value are separately owned C handles.
+        unsafe {
+            let mut context = ptr::null_mut();
+            ffi::duckdb_connection_get_client_context(connection.con, &mut context);
+            if context.is_null() {
+                return Err(Error::DuckDBFailure(
+                    ffi::Error::new(ffi::DuckDBError),
+                    Some("could not access connection configuration".into()),
+                ));
+            }
+            let mut value = ffi::duckdb_client_context_get_config_option(context, name.as_ptr(), ptr::null_mut());
+            ffi::duckdb_destroy_client_context(&mut context);
+            if value.is_null() {
+                return Ok(None);
+            }
+            let text = if ffi::duckdb_is_null_value(value) {
+                None
+            } else {
+                ffi::DuckDbString::from_nullable_ptr(ffi::duckdb_get_varchar(value))
+                    .map(|text| text.to_string_lossy().into_owned())
+            };
+            ffi::duckdb_destroy_value(&mut value);
+            Ok(text)
+        }
+    }
+}
+
 /// duckdb access mode, default is Automatic
 #[derive(Debug, Eq, PartialEq, Clone, EnumString, Display, AsRefStr)]
 pub enum AccessMode {
@@ -164,6 +201,38 @@ impl Drop for Config {
 #[cfg(test)]
 mod test {
     use crate::{Config, Connection, Result, types::Value};
+
+    #[test]
+    fn config_option_reads_preserve_profiler_output() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        assert_eq!(connection.get_config_option("enable_profiling")?, None);
+        assert_eq!(connection.get_config_option("missing_duckdb_config_option")?, None);
+        assert!(connection.get_config_option("invalid\0name").is_err());
+        connection.execute_batch("set threads=2")?;
+        assert_eq!(connection.get_config_option("threads")?.as_deref(), Some("2"));
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("profile.txt");
+        let escaped = output.to_str().unwrap().replace('\'', "''");
+        connection.execute_batch(&format!(
+            "set profiling_output='{escaped}'; set profiling_coverage='all'; set enable_profiling='json'"
+        ))?;
+        for previous_query in [false, true] {
+            if previous_query {
+                connection.execute_batch("select 42 as previous_query")?;
+            }
+            std::fs::write(&output, "user-owned-sentinel").unwrap();
+            assert_eq!(
+                connection.get_config_option("enable_profiling")?.as_deref(),
+                Some("json")
+            );
+            assert_eq!(
+                connection.get_config_option("profiling_output")?.as_deref(),
+                output.to_str()
+            );
+            assert_eq!(std::fs::read_to_string(&output).unwrap(), "user-owned-sentinel");
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_default_config() -> Result<()> {
