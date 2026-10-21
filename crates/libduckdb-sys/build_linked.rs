@@ -394,6 +394,10 @@ fn stage_runtime_lib(lib_dir: &Path, out_dir: &str) {
 fn copy_libduckdb(source_dir: &Path, lib_filename: &str, out_dir: &str) -> Result<(), Box<dyn std::error::Error>> {
     let source = source_dir.join(lib_filename);
     let dest = Path::new(out_dir).join(lib_filename);
+    // Removing the destination would delete the source when both name the same file.
+    if dest.exists() && fs::canonicalize(&source)? == fs::canonicalize(&dest)? {
+        return Ok(());
+    }
     if dest.exists() {
         fs::remove_file(&dest)?;
     }
