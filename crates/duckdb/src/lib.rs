@@ -714,6 +714,19 @@ impl Connection {
         self.db.borrow().get_interrupt_handle()
     }
 
+    /// Returns the raw C API handle of this connection, for native code that
+    /// must attach state to the same DuckDB client context.
+    ///
+    /// # Safety
+    ///
+    /// The handle is valid only while this `Connection` is open. The caller
+    /// must not disconnect it, and must not use it while a query is running
+    /// on this connection.
+    #[inline]
+    pub unsafe fn raw_connection(&self) -> ffi::duckdb_connection {
+        self.db.borrow().con
+    }
+
     /// Close the DuckDB connection.
     ///
     /// This is functionally equivalent to the `Drop` implementation for
@@ -788,6 +801,24 @@ mod test {
         assert!(connection.extract_statement_count("SELECT\0 1").is_err());
         // Extraction errors leave the connection usable.
         assert_eq!(connection.extract_statement_count("SELECT 1")?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_connection_addresses_the_same_client_context() -> Result<()> {
+        let db = checked_memory_handle();
+        db.execute_batch("SET VARIABLE marker = 42")?;
+        let raw = unsafe { db.raw_connection() };
+        assert!(!raw.is_null());
+        let sql = std::ffi::CString::new("SELECT getvariable('marker')").unwrap();
+        let value = unsafe {
+            let mut result = std::mem::zeroed();
+            assert_eq!(ffi::duckdb_query(raw, sql.as_ptr(), &mut result), ffi::DuckDBSuccess);
+            let value = ffi::duckdb_value_int32(&mut result, 0, 0);
+            ffi::duckdb_destroy_result(&mut result);
+            value
+        };
+        assert_eq!(value, 42);
         Ok(())
     }
 
